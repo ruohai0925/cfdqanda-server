@@ -40,7 +40,18 @@ TEST_TAG = f"__test_step007_{uuid.uuid4().hex[:8]}"
 
 @pytest.fixture(scope="module")
 def sb():
-    """Create a Supabase client for tests."""
+    """Create a Supabase client for tests.
+
+    Opt-in only (RUN_LIVE_TESTS=1). Having credentials is NOT enough: importing
+    worker/api_server runs load_dotenv(), so a plain `pytest` in cfdqanda-server/
+    picks up the PRODUCTION .env. On 2026-11-24 that ran this test against the
+    live project: it inserted queued jobs under a real user's id, production
+    workers claimed and ran them (one of them three times), and their failure
+    artifacts landed in that user's Storage folder. Point it at a staging
+    project, never at production.
+    """
+    if os.environ.get("RUN_LIVE_TESTS") != "1":
+        pytest.skip("live Supabase test: set RUN_LIVE_TESTS=1 against a NON-production project")
     url = os.environ.get("SUPABASE_URL")
     key = os.environ.get("SUPABASE_SERVICE_KEY")
     if not url or not key:

@@ -27,6 +27,11 @@ from token_extractor import extract_token_usage
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+# Default Codex model when a job names none. gpt-6-luna since 2026-11-24 (owner's
+# call: strong results at low cost, and it is the model behind Foam-Agent's
+# published FoamBench numbers). Override with DEFAULT_CODEX_MODEL.
+DEFAULT_CODEX_MODEL = os.environ.get('DEFAULT_CODEX_MODEL', 'gpt-6-luna')
+
 # --- 新增这两行 ---
 from dotenv import load_dotenv
 load_dotenv()  # 自动读取同目录下的 .env 文件
@@ -736,8 +741,22 @@ def recover_stale_jobs():
 _last_purge_time = 0.0
 PURGE_INTERVAL = 3600       # seconds between purge runs
 PURGE_RETENTION_DAYS = 7    # keep soft-deleted rows for 7 days before hard-delete
-TTL_FAILED_DAYS = 30        # auto-expire failed/cancelled tasks after 30 days
-TTL_COMPLETED_DAYS = 90     # auto-expire completed tasks after 90 days
+
+
+def _ttl_days(name, default):
+    """Days before a finished task is auto-expired; 0 (or less) turns it off.
+    Users' own deletions are purged after PURGE_RETENTION_DAYS either way."""
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        logger.warning(f"{name}={os.environ.get(name)!r} is not an integer; using {default}")
+        return default
+
+
+# Owner's call 2026-11-24: Storage use is ~5 GB of 100 GB, so production sets
+# both to 0 and keeps every task; the defaults are the old 30/90 days.
+TTL_FAILED_DAYS = _ttl_days("TTL_FAILED_DAYS", 30)         # failed/cancelled
+TTL_COMPLETED_DAYS = _ttl_days("TTL_COMPLETED_DAYS", 90)   # completed
 
 
 def run_purge_cycle():
@@ -766,29 +785,32 @@ def _purge_expired_simulations():
     now_utc = datetime.now(timezone.utc)
 
     try:
-        # 1. Auto-expire failed/cancelled > TTL_FAILED_DAYS
-        failed_cutoff = (now_utc - timedelta(days=TTL_FAILED_DAYS)).isoformat()
-        resp1 = (
-            supabase.table('simulations')
-            .update({'deleted_at': now_utc.isoformat()})
-            .is_('deleted_at', 'null')
-            .in_('status', ['failed', 'cancelled'])
-            .lt('created_at', failed_cutoff)
-            .execute()
-        )
-        expired_failed = len(resp1.data) if resp1.data else 0
+        expired_failed = expired_completed = 0
+        # 1. Auto-expire failed/cancelled > TTL_FAILED_DAYS (0 = keep forever)
+        if TTL_FAILED_DAYS > 0:
+            failed_cutoff = (now_utc - timedelta(days=TTL_FAILED_DAYS)).isoformat()
+            resp1 = (
+                supabase.table('simulations')
+                .update({'deleted_at': now_utc.isoformat()})
+                .is_('deleted_at', 'null')
+                .in_('status', ['failed', 'cancelled'])
+                .lt('created_at', failed_cutoff)
+                .execute()
+            )
+            expired_failed = len(resp1.data) if resp1.data else 0
 
-        # 2. Auto-expire completed > TTL_COMPLETED_DAYS
-        completed_cutoff = (now_utc - timedelta(days=TTL_COMPLETED_DAYS)).isoformat()
-        resp2 = (
-            supabase.table('simulations')
-            .update({'deleted_at': now_utc.isoformat()})
-            .is_('deleted_at', 'null')
-            .eq('status', 'completed')
-            .lt('created_at', completed_cutoff)
-            .execute()
-        )
-        expired_completed = len(resp2.data) if resp2.data else 0
+        # 2. Auto-expire completed > TTL_COMPLETED_DAYS (0 = keep forever)
+        if TTL_COMPLETED_DAYS > 0:
+            completed_cutoff = (now_utc - timedelta(days=TTL_COMPLETED_DAYS)).isoformat()
+            resp2 = (
+                supabase.table('simulations')
+                .update({'deleted_at': now_utc.isoformat()})
+                .is_('deleted_at', 'null')
+                .eq('status', 'completed')
+                .lt('created_at', completed_cutoff)
+                .execute()
+            )
+            expired_completed = len(resp2.data) if resp2.data else 0
 
         if expired_failed or expired_completed:
             logger.info(f"TTL auto-expire: {expired_failed} failed/cancelled, {expired_completed} completed tasks marked for deletion")
@@ -2057,7 +2079,7 @@ def _build_llm_env(llm_config):
 
     env = {}
     effective_provider = llm_config.get('model_provider') or 'openai-codex'
-    effective_version = llm_config.get('model_version') or 'gpt-5.6-sol'
+    effective_version = llm_config.get('model_version') or DEFAULT_CODEX_MODEL
 
     # OpenAI-compatible providers: map to 'openai' for Foam-Agent, but first
     # fill in the provider's standard endpoint if the user didn't supply one.
@@ -2296,7 +2318,7 @@ def _handle_controlled_pipeline(job):
             'user_id': job.get('user_id'),
             'created_at': job.get('created_at'),
             'model_provider': llm_config.get('model_provider') or 'openai-codex',
-            'model_version': llm_config.get('model_version') or 'gpt-5.6-sol',
+            'model_version': llm_config.get('model_version') or DEFAULT_CODEX_MODEL,
             'has_user_api_key': bool(llm_config.get('api_key')),
             'has_codex_token': bool(llm_config.get('codex_token')),
             'base_url': llm_config.get('base_url'),
@@ -3130,7 +3152,7 @@ def find_and_process_job():
         'user_id': job.get('user_id'),
         'created_at': job.get('created_at'),
         'model_provider': llm_config.get('model_provider') or 'openai-codex',
-        'model_version': llm_config.get('model_version') or 'gpt-5.6-sol',
+        'model_version': llm_config.get('model_version') or DEFAULT_CODEX_MODEL,
         'has_user_api_key': bool(llm_config.get('api_key')),
         'has_codex_token': bool(llm_config.get('codex_token')),
         'base_url': llm_config.get('base_url'),
@@ -3152,7 +3174,7 @@ def find_and_process_job():
     try:
         # Set env vars for Foam-Agent's Config.__post_init__() to read natively
         effective_provider = llm_config.get('model_provider') or 'openai-codex'
-        effective_version = llm_config.get('model_version') or 'gpt-5.6-sol'
+        effective_version = llm_config.get('model_version') or DEFAULT_CODEX_MODEL
 
         # OpenAI-compatible providers (DeepSeek, Qwen): map to 'openai' for Foam-Agent
         # and set OPENAI_API_BASE so LangChain's ChatOpenAI routes to the correct endpoint.
