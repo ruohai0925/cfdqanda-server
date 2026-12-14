@@ -586,11 +586,12 @@ def test_snapshot_ignores_mesh_results_and_logs(tmp_path):
     (case / "0.05").mkdir()
     (case / "0.05" / "U").write_text("result")
     (case / "log.blockMesh").write_text("log")
+    (case / "workflow.log").write_text("Foam-Agent log")  # job 874: showed up in changed_files
     (case / "processor0").mkdir()
     (case / "processor0" / "x").write_text("x")
     snap = sp.snapshot_case(str(case))
     assert "system/blockMeshDict" in snap and "0/U" in snap and "Allrun" in snap
-    assert not [k for k in snap if k.startswith(("0.05", "processor", "log.", "constant/polyMesh"))]
+    assert not [k for k in snap if k.startswith(("0.05", "processor", "log.", "constant/polyMesh")) or k.endswith(".log")]
 
 
 def test_touches_mesh():

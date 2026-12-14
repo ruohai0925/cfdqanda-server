@@ -833,7 +833,7 @@ def touches_mesh(relpath):
 
 
 _SNAPSHOT_SKIP_DIRS = {"postProcessing", "dynamicCode", "step"}
-_SNAPSHOT_SKIP_FILES = ("log.*", "*.out", "*.err", "*.foam", "*.png", "*.zip", "*.gz", "*.orig")
+_SNAPSHOT_SKIP_FILES = ("log.*", "*.log", "*.out", "*.err", "*.foam", "*.png", "*.zip", "*.gz", "*.orig")
 SNAPSHOT_MAX_BYTES = 512 * 1024
 
 
