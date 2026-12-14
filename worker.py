@@ -1102,6 +1102,40 @@ _PLATFORM_NOTE = (
 )
 
 
+# Supersonic / shock flows (rhoCentralFoam). Root cause of #870 (Mach 3
+# cylinder, 2026-12-13): (1) the whole domain initialised at the freestream
+# velocity sucks the leeward side of the body to near-vacuum and the solver
+# dies in sqrt() within ~2e-5 s; (2) fvSchemes written rhoPimpleFoam-style
+# without reconstruct(...) entries, so the shock hits the body with unlimited
+# linear reconstruction. Foam-Agent's repair loop kept editing div(phi,U),
+# which rhoCentralFoam never reads. Both fixes together made the case run.
+_SUPERSONIC_RE = _re.compile(
+    r'rhocentralfoam|supersonic|hypersonic|bow.?shock|超音速|超声速|高超声速|弓形激波|激波',
+    _re.IGNORECASE)
+_MACH_RE = _re.compile(r'(?:\bmach|马赫数?|\bma\b)\s*(?:number|数)?\s*[-=:≈≥>]?\s*(\d+(?:\.\d+)?)',
+                       _re.IGNORECASE)
+_SUPERSONIC_NOTE = (
+    "Supersonic flow with shocks: if you use rhoCentralFoam, "
+    "(1) system/fvSchemes interpolationSchemes MUST contain "
+    "'reconstruct(rho) vanLeer; reconstruct(U) vanLeerV; reconstruct(T) vanLeer;' "
+    "(as in the v10 forwardStep tutorial) — rhoCentralFoam does not read div(phi,U), and "
+    "unlimited linear reconstruction crashes when the shock reaches the body; "
+    "(2) for a blunt/bluff body, start from rest: 0/U internalField uniform (0 0 0) with "
+    "p and T at freestream values, and let the supersonic inlet carry the flow in. "
+    "Initialising the whole domain at the freestream velocity pulls the leeward side "
+    "to near-vacuum and the run fails within microseconds (floating point exception in sqrt)."
+)
+# Step-by-step mode leaves this out: judging initial conditions and schemes at
+# setup_review is what the student is meant to learn there.
+_STEP_MODE_SKIP_WARNINGS = {'supersonic_hints'}
+
+
+def _is_supersonic(prompt):
+    if _SUPERSONIC_RE.search(prompt):
+        return True
+    return any(float(m.group(1)) > 1.0 for m in _MACH_RE.finditer(prompt))
+
+
 def _check_prompt(prompt, job_id):
     """
     Pre-check user prompt for known issues before running Foam-Agent.
@@ -1149,6 +1183,10 @@ def _check_prompt(prompt, job_id):
                 ),
             })
             break
+
+    # 2b. Supersonic / shock flows (rhoCentralFoam gotchas)
+    if _is_supersonic(prompt):
+        warnings.append({'type': 'supersonic_hints', 'message': _SUPERSONIC_NOTE})
 
     # 3. Complex simulations likely to exceed disk/memory limits
     prompt_lower = prompt.lower()
@@ -2422,6 +2460,9 @@ def _handle_controlled_pipeline(job):
     augmented_prompt = pipeline_state.get('augmented_prompt')
     if not augmented_prompt:
         prompt_warnings = _check_prompt(job['prompt'], job_id)
+        if is_step_v2:
+            prompt_warnings = [w for w in prompt_warnings
+                               if w['type'] not in _STEP_MODE_SKIP_WARNINGS]
         if prompt_warnings:
             augmented_prompt = job['prompt'] + "\n\n" + "\n".join(
                 f"[PLATFORM NOTE] {w['message']}" for w in prompt_warnings
