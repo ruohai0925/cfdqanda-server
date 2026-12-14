@@ -48,6 +48,13 @@ RUN /opt/conda/envs/FoamAgent/bin/pip install --no-cache-dir \
 # Pinned to upstream constraints.txt.
 RUN /opt/conda/envs/FoamAgent/bin/pip install --no-cache-dir gmsh==4.13.1
 
+# Step mode (v2) renders mesh/field images with pyvista off-screen, which needs
+# an X server: xvfb-run provides a virtual one per render. Kept after the heavy
+# layers (cheap; they stay cached) and before the script COPYs.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends xvfb xauth \
+    && rm -rf /var/lib/apt/lists/*
+
 # --- Copy Worker scripts into the image ---
 # These are our cfdqanda-server files that orchestrate Foam-Agent execution.
 WORKDIR /app/worker
@@ -58,6 +65,9 @@ COPY token_extractor.py .
 COPY mcp_client.py .
 COPY case_lint.py .
 COPY taxonomy.py .
+COPY step_pipeline.py .
+COPY step_views.py .
+COPY step_llm.py .
 
 # --- Worker entrypoint ---
 # The base image's entrypoint (foamagent-entrypoint.sh) sources OpenFOAM and

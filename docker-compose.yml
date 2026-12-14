@@ -85,6 +85,10 @@ services:
       # container still ran the old copy). Mount them like the rest.
       - ./case_lint.py:/app/worker/case_lint.py:ro
       - ./taxonomy.py:/app/worker/taxonomy.py:ro
+      # Step-by-step controlled mode (v2)
+      - ./step_pipeline.py:/app/worker/step_pipeline.py:ro
+      - ./step_views.py:/app/worker/step_views.py:ro
+      - ./step_llm.py:/app/worker/step_llm.py:ro
       # Bind mount Foam-Agent repo from host into the container.
       # This overrides the baked-in copy, allowing git pull without rebuilding.
       # Set FOAM_AGENT_HOST_PATH in .env to the absolute host path.

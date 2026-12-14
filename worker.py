@@ -1946,7 +1946,7 @@ def _upload_and_fail(job_id, user_id, error_msg, run_dir=None, extra_result=None
 
 
 def _upload_and_complete(job_id, user_id, run_dir, output_path, log_path, allrun_audit,
-                         upload_dir=None, extra_result=None):
+                         upload_dir=None, extra_result=None, final_fields=None):
     """Upload results to Supabase Storage and update DB status to completed.
 
     Args:
@@ -1955,6 +1955,9 @@ def _upload_and_complete(job_id, user_id, run_dir, output_path, log_path, allrun
                     here because the generated OpenFOAM files live outside run_dir.
         extra_result: Additional dict entries merged into result_data — used to
                     carry a warning when the run completed with a caveat.
+        final_fields: Columns overriding the final update. Step mode (v2) keeps
+                    pipeline_state (steps + history are what the user reviews)
+                    and sets pipeline_stage='completed' instead of clearing both.
     """
     # Sanitize simulation.log before uploading to prevent credential leaks
     _sanitize_log_file(os.path.join(run_dir, "simulation.log"))
@@ -2020,7 +2023,7 @@ def _upload_and_complete(job_id, user_id, run_dir, output_path, log_path, allrun
     except Exception as e:
         logger.warning(f"Job {job_id}: failed to read pipeline_state for stage_feedback: {e}")
 
-    supabase.table('simulations').update({
+    final_update = {
         'status': 'completed',
         'result_data': final_result,
         'pipeline_stage': None,
@@ -2029,7 +2032,10 @@ def _upload_and_complete(job_id, user_id, run_dir, output_path, log_path, allrun
         # so before 2026-09-22 it equalled created_at on most rows and a run's
         # turnaround could not be measured at all.
         'updated_at': datetime.now(timezone.utc).isoformat(),
-    }).eq('id', job_id).execute()
+    }
+    if final_fields:
+        final_update.update(final_fields)
+    supabase.table('simulations').update(final_update).eq('id', job_id).execute()
 
     logger.info(f"Job {job_id} completed and all files uploaded successfully. "
                f"Total files: {uploaded_count}, Failed: {failed_count}")
@@ -2227,6 +2233,140 @@ def _update_pipeline_state(job_id, stage, status, pipeline_state, extra_fields=N
     supabase.table('simulations').update(update_data).eq('id', job_id).execute()
 
 
+# --- Step-by-step controlled mode (v2) ---
+# The state machine lives in step_pipeline.py; this adapter gives it the
+# worker's Supabase, storage, MCP and subprocess plumbing. Only jobs with
+# pipeline_state.version == 2 use it.
+
+# A BYOK job's credentials are wiped from the DB on first touch, but a v2 job
+# comes back to this worker after every checkpoint and still needs them (MCP
+# server env, plot-spec translation). Kept in memory only, per bound job.
+_step_llm_configs = {}
+
+STEP_LLM_TIMEOUT = int(os.environ.get("STEP_LLM_TIMEOUT", "300"))
+
+
+class _StepRuntime:
+    """Worker-side runtime for step_pipeline.advance()."""
+
+    def __init__(self, llm_config):
+        self.llm_config = llm_config or {}
+        self.foam_agent_dir = FOAM_AGENT_DIR
+
+    def update(self, job_id, fields):
+        supabase.table('simulations').update(fields).eq('id', job_id).execute()
+
+    def read(self, job_id):
+        resp = supabase.table('simulations').select('status, pipeline_state').eq('id', job_id).execute()
+        return resp.data[0] if resp.data else None
+
+    def job_dir(self, job):
+        path = os.path.join(FOAM_AGENT_DIR, "runs", str(job['id']))
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def prepare_case(self, job, case_dir):
+        """Same post-processing as v1 input_writer: safe dir name, prompt.txt, output link."""
+        case_dir = _sanitize_case_dir(case_dir)
+        run_dir = self.job_dir(job)
+        prompt_path = os.path.join(run_dir, "prompt.txt")
+        if not os.path.exists(prompt_path):
+            with open(prompt_path, "w") as f:
+                f.write((job.get('pipeline_state') or {}).get('augmented_prompt') or job['prompt'])
+        output_link = os.path.join(run_dir, "output")
+        if case_dir and not os.path.lexists(output_link):
+            try:
+                os.symlink(case_dir, output_link)
+            except OSError:
+                pass
+        return case_dir
+
+    def upload_file(self, local_path, storage_path, content_type):
+        with open(local_path, 'rb') as f:
+            content = f.read()
+        bucket = supabase.storage.from_("simulation_results")
+        try:
+            bucket.remove([storage_path])
+        except Exception:
+            pass
+        bucket.upload(path=storage_path, file=content, file_options={"content-type": content_type})
+
+    def upload_case(self, job, case_dir):
+        storage_base_path = f"public/{job['user_id']}/{job['id']}"
+        file_tree = build_file_tree(case_dir)
+        uploaded, failed, total = upload_directory_to_storage(case_dir, storage_base_path, supabase)
+        return {'storage_base_path': storage_base_path, 'file_tree': file_tree,
+                'upload_stats': {'uploaded': uploaded, 'failed': failed, 'total_bytes': total}}
+
+    def mcp(self, tool, **kwargs):
+        import asyncio
+        from mcp_client import FoamAgentMCPClient
+
+        async def _call():
+            client = FoamAgentMCPClient(_get_mcp_server_manager().url)
+            async with client:
+                return await getattr(client, tool)(**kwargs)
+        return asyncio.run(_call())
+
+    def llm(self, system, user):
+        import tempfile
+        env = _build_subprocess_env()
+        env.update(_build_llm_env(self.llm_config))
+        env['FOAM_AGENT_DIR'] = FOAM_AGENT_DIR
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "step_llm.py")
+        with tempfile.TemporaryDirectory(prefix="step_llm_") as tmp:
+            req, res = os.path.join(tmp, "request.json"), os.path.join(tmp, "result.json")
+            with open(req, "w") as f:
+                json.dump({"system": system, "user": user}, f)
+            proc = subprocess.run([sys.executable, script, req, res], cwd=FOAM_AGENT_DIR, env=env,
+                                  capture_output=True, text=True, timeout=STEP_LLM_TIMEOUT)
+            try:
+                with open(res) as f:
+                    out = json.load(f)
+            except (OSError, ValueError):
+                raise RuntimeError(f"model call exited with code {proc.returncode}: "
+                                   f"{(proc.stderr or proc.stdout)[-500:]}")
+        if not out.get('ok'):
+            raise RuntimeError(out.get('error') or 'model call failed')
+        return out['text']
+
+    def run_script(self, command, cwd, log_path, job_id, timeout):
+        return _run_subprocess_with_polling(["bash", "-c", command], cwd, _build_subprocess_env(),
+                                            log_path, job_id, timeout, run_dir=cwd)
+
+    def render(self, command, case, out_dir, spec=None):
+        import step_pipeline
+        return step_pipeline.render_subprocess(command, case, out_dir, spec, env=_build_subprocess_env())
+
+    def cancel(self, job, case_dir):
+        _upload_and_fail(job['id'], job['user_id'], 'Simulation cancelled by user.', run_dir=case_dir)
+        supabase.table('simulations').update({'status': 'cancelled'}).eq('id', job['id']).execute()
+
+    def complete(self, job, case_dir, final_state):
+        run_dir = self.job_dir(job)
+        log_path = os.path.join(run_dir, "simulation.log")
+        allrun_audit = _run_allrun_audit(case_dir, job['id'])
+        _upload_and_complete(job['id'], job['user_id'], run_dir, case_dir, log_path, allrun_audit,
+                             upload_dir=case_dir,
+                             final_fields={'pipeline_stage': 'completed', 'pipeline_state': final_state})
+
+    def log(self, job_id, stage, message):
+        _append_mcp_log(job_id, stage, message)
+
+    def job_timeout(self, job):
+        if job.get('timeout_minutes'):
+            return int(job['timeout_minutes']) * 60
+        return SIMULATION_TIMEOUT
+
+    def explain_error(self, exc):
+        provider = self.llm_config.get('model_provider') or 'openai-codex'
+        if provider in ('deepseek', 'qwen', 'claude-bridge'):
+            provider = 'openai'
+        is_byok = bool(self.llm_config.get('api_key') or self.llm_config.get('codex_token'))
+        msg, _cat = _diagnose_error_text(str(exc), provider, is_byok)
+        return msg or str(exc)[:500]
+
+
 def _handle_controlled_pipeline(job):
     """
     Drive the MCP controlled pipeline state machine.
@@ -2260,6 +2400,13 @@ def _handle_controlled_pipeline(job):
     # Defined here so the exception handler can diagnose auth/quota errors
     # using BYOK status and provider info.
     llm_config = job.get('llm_config') or {}
+    # Step mode (v2): separate state machine in step_pipeline.py. v1 is untouched.
+    is_step_v2 = pipeline_state.get('version') == 2
+    if is_step_v2:
+        if any(llm_config.get(k) for k in ('api_key', 'codex_token', 'base_url')):
+            _step_llm_configs[job_id] = dict(llm_config)
+        else:
+            llm_config = _step_llm_configs.get(job_id, llm_config)
     is_byok = bool(llm_config.get('api_key') or llm_config.get('codex_token'))
     effective_provider = llm_config.get('model_provider') or 'openai-codex'
     if effective_provider in ('deepseek', 'qwen', 'claude-bridge'):
@@ -2353,7 +2500,10 @@ def _handle_controlled_pipeline(job):
                 logger.warning(f"Job {job_id}: failed to clear tokens from DB: {e}")
 
         # Determine which stage to execute based on current pipeline_stage
-        if pipeline_stage is None:
+        if is_step_v2:
+            import step_pipeline
+            step_pipeline.advance(job, pipeline_state, _StepRuntime(llm_config))
+        elif pipeline_stage is None:
             # New job — start from plan
             asyncio.run(_mcp_stage_plan(job, pipeline_state, active_checkpoints))
         elif pipeline_stage == 'plan_review':
@@ -2385,10 +2535,12 @@ def _handle_controlled_pipeline(job):
         else:
             error_msg = f"Pipeline error at stage '{pipeline_stage}': {str(e)}"
             extra_result = None
+        # v2 keeps whatever stage the step pipeline last wrote (it may have
+        # advanced several stages since this call started).
         _upload_and_fail(job_id, job['user_id'], error_msg,
                          run_dir=run_dir,
                          extra_result=extra_result,
-                         extra_fields={'pipeline_stage': pipeline_stage})
+                         extra_fields=None if is_step_v2 else {'pipeline_stage': pipeline_stage})
 
     # --- Check if job reached a terminal state → release the lock ---
     # Terminal states: completed, failed, cancelled (no more stages to run).
@@ -2402,6 +2554,7 @@ def _handle_controlled_pipeline(job):
     if final_status in ('completed', 'failed', 'cancelled'):
         _bound_pipeline_job_id = None
         _bound_checkpoint_since = None
+        _step_llm_configs.pop(job_id, None)
         logger.info(f"Job {job_id}: final status={final_status}, worker lock released")
     elif final_status == 'checkpoint':
         # Record when the checkpoint wait started
@@ -2899,6 +3052,21 @@ def _poll_bound_pipeline_job():
         # The confirm API sets pipeline_state.confirmed=True while keeping
         # status='checkpoint', so claim_next_job() cannot steal this job.
         pipeline_state = job.get('pipeline_state') or {}
+        # Step mode (v2): a revise request uses the same wake-up mechanism as
+        # confirm (status stays 'checkpoint', only the bound worker sees it).
+        # pending_action is left in place for step_pipeline to consume.
+        if (status == 'checkpoint' and pipeline_state.get('version') == 2
+                and pipeline_state.get('pending_action') and not pipeline_state.get('confirmed')):
+            supabase.table('simulations').update({
+                'status': 'running',
+                'pipeline_state': pipeline_state,
+            }).eq('id', job_id).execute()
+            job['pipeline_state'] = pipeline_state
+            job['status'] = 'running'
+            _bound_checkpoint_since = None
+            logger.info(f"Bound job {job_id}: revise requested at '{job.get('pipeline_stage')}', resuming")
+            return job
+
         if status == 'checkpoint' and pipeline_state.get('confirmed'):
             # Clear the confirmed flag and set status to running
             pipeline_state.pop('confirmed', None)
@@ -2927,6 +3095,7 @@ def _poll_bound_pipeline_job():
             logger.info(f"Bound job {job_id}: reached terminal status={status}, releasing lock")
             _bound_pipeline_job_id = None
             _bound_checkpoint_since = None
+            _step_llm_configs.pop(job_id, None)
             return None
 
         # Still at checkpoint (not confirmed) or running — keep waiting
