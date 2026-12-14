@@ -208,6 +208,19 @@ def test_thermo_constants_for_air():
     assert sv._thermo_constants(os.path.join(FIX, "cavity")) is None
 
 
+def test_mesh_legend_skips_2d_planes_and_processors():
+    types = {"inlet": "patch", "front": "empty", "axis": "wedge", "cyl": "wall",
+             "procBoundary0to1": "processor", "sym": "symmetryPlane", "odd": None}
+    two_d = sv.mesh_legend(types, two_d=True)
+    assert [(n, t) for n, t, _ in two_d] == [("inlet", "patch"), ("cyl", "wall"), ("sym", "symmetryPlane"),
+                                            ("odd", "patch")]
+    assert len({c for _, _, c in two_d}) == 4
+    three_d = sv.mesh_legend(types, two_d=False)
+    assert [n for n, _, _ in three_d] == ["inlet", "front", "axis", "cyl", "sym", "odd"]
+    many = sv.mesh_legend({f"p{i}": "patch" for i in range(40)}, two_d=False)
+    assert len(many) == 40 and all(c in sv.PATCH_COLORS for _, _, c in many)
+
+
 # ---------------------------------------------------------------- rendering
 
 def _can_render():
@@ -241,6 +254,12 @@ def test_render_mesh_cavity(meshed_cavity, tmp_path):
     assert res["body_patches"] == []  # cavity walls are the domain itself
     assert [i["caption"] for i in res["images"]] == ["overview"]
     assert os.path.getsize(res["images"][0]["file"]) > 10_000
+    # Patch colours come with a legend; the empty front/back pair is not drawn.
+    assert [(e["patch"], e["type"]) for e in res["legend"]] == [("movingWall", "wall"), ("fixedWalls", "wall")]
+    assert len({e["color"] for e in res["legend"]}) == 2
+    import matplotlib.image as mpimg
+    h, w = mpimg.imread(res["images"][0]["file"]).shape[:2]
+    assert (w, h) == (1400 + 360, 1000)  # render + legend panel
 
 
 @needs_render

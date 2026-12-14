@@ -19,7 +19,7 @@ COPY requirements-api.txt .
 RUN pip install --no-cache-dir -r requirements-api.txt
 
 # Copy application code
-COPY api_server.py runner_api.py ./
+COPY api_server.py runner_api.py class_api.py ./
 
 # Expose the API port
 EXPOSE 8000

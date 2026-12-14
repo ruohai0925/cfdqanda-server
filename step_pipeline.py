@@ -122,6 +122,31 @@ def is_v2(pipeline_state):
     return isinstance(pipeline_state, dict) and pipeline_state.get("version") == VERSION
 
 
+# What the job was doing at each stage, for failure messages ("... stopped while <text>").
+STAGE_ACTIVITY = {
+    "step_generating": "generating the case files",
+    "step_meshing": "generating the mesh",
+    "mesh_review": "applying the mesh review",
+    "setup_review": "applying the setup review",
+    "step_running": "running the solver",
+    "run_failed": "handling the failed run",
+    "step_visualizing": "rendering the result plots",
+    "viz_review": "applying the plot review",
+}
+
+
+def failure_message(stage, ps, err):
+    """Error text for a step-mode job that stopped on an unexpected exception."""
+    if stage == "step_revising":
+        step = (ps or {}).get("revise_step")
+        activity = f"revising the {step} step" if step else "applying a revision"
+    elif stage is None:
+        activity = "starting"
+    else:
+        activity = STAGE_ACTIVITY.get(stage, f"at stage {stage}")
+    return f"Step-by-step mode stopped while {activity}: {err}"
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -197,6 +222,13 @@ def _history(ps, **entry):
     return entry
 
 
+def _generated_entry(ps, step):
+    for h in ps["history"]:
+        if h.get("step") == step and h.get("action") == "generated":
+            return h
+    return None
+
+
 def _confirm_comment(ps, stage):
     for fb in reversed(ps.get("stage_feedback") or []):
         if fb.get("action") == "confirm":
@@ -234,7 +266,7 @@ def _generate(job, ps, rt):
             raise RuntimeError(f"input_writer returned no case directory ({files.get('case_dir')!r})")
         ps["case_dir"] = case_dir
         ps["allrun_script"] = files.get("allrun_script", "")
-    if not any(h.get("action") == "generated" and h.get("step") == "mesh" for h in ps["history"]):
+    if _generated_entry(ps, "mesh") is None:
         _history(ps, step="mesh", iteration=1, action="generated")
     ps["steps"].setdefault("mesh", {"iteration": 1})
     _mesh_to_review(job, ps, rt)
@@ -265,6 +297,11 @@ def _mesh(job, ps, rt):
             # Internal (frontend ignores it): lets the plot translator place "near the body" boxes.
             ps["body"] = {"patches": meta["body_patches"], "bounds": meta.get("body_bounds")}
         mesh.update(status="review", quality=quality, images=images, error=None)
+        # Later versions carry their images on their history entry; give version 1
+        # the same, so earlier versions stay viewable after a revision.
+        gen = _generated_entry(ps, "mesh") if mesh["iteration"] == 1 else None
+        if gen is not None:
+            gen["images"] = images
         if render_error:
             mesh["render_error"] = render_error
         else:
@@ -342,8 +379,8 @@ def _viz_default(job, ps, rt):
     if not images and err is None:
         err = "None of the default fields (Ma, p, T, U) were found in the results; ask for a plot of another field."
     viz.update(iteration=1, status="review", images=images, error=err)
-    if not any(h.get("step") == "viz" and h.get("action") == "generated" for h in ps["history"]):
-        _history(ps, step="viz", iteration=1, action="generated")
+    gen = _generated_entry(ps, "viz") or _history(ps, step="viz", iteration=1, action="generated")
+    gen["images"] = images  # keeps version 1 viewable after later plot requests
     _checkpoint(job, ps, rt, "viz_review")
 
 

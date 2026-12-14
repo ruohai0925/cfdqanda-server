@@ -479,7 +479,8 @@ def _plotter():
     return pl
 
 
-def _finish(pl, two_d, bounds, path, title=None):
+def _finish(pl, two_d, bounds, path, title=None, legend=None):
+    """Frame the view and write the PNG; `legend` [(patch, type, colour)] adds a side panel."""
     if title:
         pl.add_text(title, position="upper_left", font_size=12, color="black")
     if two_d:
@@ -488,9 +489,13 @@ def _finish(pl, two_d, bounds, path, title=None):
         pl.reset_camera(bounds=bounds)
     else:
         pl.reset_camera()
-    pl.screenshot(path)
+    if legend is None:
+        pl.screenshot(path)
+        pl.close()
+        return path
+    img = pl.screenshot(return_img=True)
     pl.close()
-    return path
+    return _save_with_legend(img, path, legend)
 
 
 def _thermo_constants(case):
@@ -555,12 +560,75 @@ def _field_names(mesh):
     return names
 
 
+# Distinct, print-friendly patch colours (Tableau 10, then a few extras).
+PATCH_COLORS = ("#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b",
+                "#e377c2", "#17becf", "#bcbd22", "#7f7f7f", "#393b79", "#637939",
+                "#8c6d31", "#843c39", "#7b4173", "#3182bd")
+LEGEND_MAX = 16
+# 2D cases: front/back planes cover the whole view; they are not boundaries the student reviews.
+HIDDEN_2D_PATCH_TYPES = ("empty", "wedge")
+
+
+def mesh_legend(types, two_d):
+    """[(patch, type, colour)] for the mesh images, in constant/polyMesh/boundary order."""
+    out = []
+    for name, ptype in types.items():
+        ptype = ptype or "patch"
+        if ptype.startswith("processor") or (two_d and ptype in HIDDEN_2D_PATCH_TYPES):
+            continue
+        out.append((name, ptype, PATCH_COLORS[len(out) % len(PATCH_COLORS)]))
+    return out
+
+
+def _save_with_legend(img, path, legend):
+    """Write the rendered image with a 'Boundary patches' legend panel on its right."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    h, w = img.shape[:2]
+    panel = 360
+    dpi = 100
+    fig = plt.figure(figsize=((w + panel) / dpi, h / dpi), dpi=dpi)
+    frac = w / (w + panel)
+    ax = fig.add_axes([0, 0, frac, 1])
+    ax.imshow(img)
+    ax.axis("off")
+    shown = legend[:LEGEND_MAX]
+    handles = [Line2D([0], [0], color=c, lw=5, label=f"{name}  ({ptype})") for name, ptype, c in shown]
+    if len(legend) > LEGEND_MAX:
+        handles.append(Line2D([0], [0], color="white", lw=0, label=f"... {len(legend) - LEGEND_MAX} more"))
+    if handles:
+        fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(frac + 0.005, 0.97),
+                   frameon=False, fontsize=13, title="Boundary patches", title_fontsize=14,
+                   alignment="left")
+    fig.savefig(path, dpi=dpi, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def _patch_trace(blk, origin):
+    """A 2D case's patch seen edge-on: its trace on the mid-plane, drawn as a thick line."""
+    try:
+        seg = blk.slice(normal="z", origin=origin)
+        if seg.n_points:
+            return seg
+    except Exception:
+        pass
+    return blk
+
+
 def render_mesh(case, out_dir):
-    """Mesh overview + near-body zoom. Returns {"images": [{"file", "caption"}], ...}."""
+    """Mesh overview + near-body zoom, patches coloured with a legend.
+
+    Returns {"images": [{"file", "caption"}], "legend": [{"patch", "type", "color"}], ...}."""
     os.makedirs(out_dir, exist_ok=True)
     data, _ = _load(case)
     g = _geometry(case, data)
     internal = data["internalMesh"]
+    present = {n for n in g["types"]
+               if _boundary_block(data, n) is not None and _boundary_block(data, n).n_cells}
+    legend = [e for e in mesh_legend(g["types"], g["two_d"]) if e[0] in present]
     shots = []
     views = [("mesh_overview.png", "overview", None)]
     if g["body"]:
@@ -570,15 +638,22 @@ def render_mesh(case, out_dir):
         pl = _plotter()
         if g["two_d"]:
             pl.add_mesh(view, style="wireframe", color="#334155", line_width=0.6)
-        else:
+        elif not legend:
             pl.add_mesh(view, color="#e2e8f0", show_edges=True, edge_color="#334155", line_width=0.4,
                         opacity=0.35)
-        for w in g["body"] or g["walls"]:
-            blk = _boundary_block(data, w)
-            if blk is not None and blk.n_cells:
-                pl.add_mesh(blk, color="#dc2626", line_width=3)
+        for name, _ptype, color in legend:
+            blk = _boundary_block(data, name)
+            wall = name in g["walls"]
+            if g["two_d"]:
+                pl.add_mesh(_patch_trace(blk, internal.center), color=color,
+                            line_width=5 if wall else 4)
+            else:
+                # 3D: the patches are the hull. Flat colours so they match the legend; outer
+                # patches translucent so a body inside stays visible.
+                pl.add_mesh(blk, color=color, show_edges=True, edge_color="#334155", line_width=0.4,
+                            opacity=1.0 if wall else 0.3, lighting=False)
         title = f"{internal.n_cells} cells" + ("" if caption == "overview" else " (near body)")
-        shots.append({"file": _finish(pl, g["two_d"], bounds, os.path.join(out_dir, fname), title),
+        shots.append({"file": _finish(pl, g["two_d"], bounds, os.path.join(out_dir, fname), title, legend),
                       "caption": caption})
     body_bounds = None
     if g["body"]:
@@ -586,7 +661,8 @@ def render_mesh(case, out_dir):
         body_bounds = [min(w[0] for w in wb), max(w[1] for w in wb),
                        min(w[2] for w in wb), max(w[3] for w in wb)]
     return {"images": shots, "two_d": g["two_d"], "wall_patches": g["walls"],
-            "body_patches": g["body"], "body_bounds": body_bounds, "n_cells": internal.n_cells}
+            "body_patches": g["body"], "body_bounds": body_bounds, "n_cells": internal.n_cells,
+            "legend": [{"patch": n, "type": t, "color": c} for n, t, c in legend]}
 
 
 def _region_bounds(spec_region, b):
