@@ -33,6 +33,7 @@ services:
     volumes:
       # Bind mount api_server.py so git pull takes effect without rebuild
       - ./api_server.py:/app/api_server.py:ro
+      - ./runner_api.py:/app/runner_api.py:ro
     environment:
       # Worker health URL for the admin status endpoint.
       # In Docker Compose, API reaches Worker by service name.

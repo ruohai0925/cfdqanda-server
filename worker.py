@@ -680,12 +680,7 @@ def recover_stale_jobs():
     Called once at Worker startup.
     """
     try:
-        response = (
-            supabase.table('simulations')
-            .select('id, created_at')
-            .eq('status', 'running')
-            .execute()
-        )
+        response = _select_running_jobs()
 
         if not response.data:
             logger.info("No stale jobs found during startup recovery.")
@@ -694,6 +689,8 @@ def recover_stale_jobs():
         now = datetime.now(timezone.utc)
         stale_jobs = []
         for job in response.data:
+            if job.get('run_on', 'platform') != 'platform':
+                continue  # runs on the owner's computer (runner_api.py), not on a worker
             try:
                 created = datetime.fromisoformat(job['created_at'].replace('Z', '+00:00'))
                 age_seconds = (now - created).total_seconds()
@@ -733,6 +730,36 @@ def recover_stale_jobs():
 
     except Exception as e:
         logger.error(f"Error during stale job recovery: {e}", exc_info=True)
+
+
+def _select_running_jobs():
+    """Running jobs with run_on when the column exists (sql/local_runner.sql);
+    before that migration every job is a platform job."""
+    try:
+        return (supabase.table('simulations').select('id, created_at, run_on')
+                .eq('status', 'running').execute())
+    except Exception as e:
+        if 'run_on' not in str(e):
+            raise
+        return (supabase.table('simulations').select('id, created_at')
+                .eq('status', 'running').execute())
+
+
+def _release_local_job(job):
+    """A platform worker must never run a run_on='local' job (it would use the
+    platform's credentials and machine). claim_next_job() filters them out once
+    sql/local_runner.sql is applied; this is the safety net if the function
+    was not updated. Returns True when the job was handed back."""
+    if job.get('run_on', 'platform') == 'platform':
+        return False
+    logger.error(
+        f"[{WORKER_ID}] claim_next_job() returned local-runner job {job['id']} — "
+        f"the claim_next_job() function lacks the run_on filter from "
+        f"sql/local_runner.sql. Handing the job back."
+    )
+    supabase.table('simulations').update({'status': 'queued'}) \
+        .eq('id', job['id']).eq('status', 'running').execute()
+    return True
 
 
 # --- 4. Purge & TTL auto-expiry ---
@@ -3142,6 +3169,9 @@ def find_and_process_job():
 
     job = response.data[0]
     job_id = job['id']
+    if _release_local_job(job):
+        time.sleep(30)  # damp the claim/release loop until the SQL function is fixed
+        return False
     _update_stats(current_job_id=job_id)
     logger.info(f"[{WORKER_ID}] Claimed job {job_id} via claim_next_job() RPC. Processing...")
 

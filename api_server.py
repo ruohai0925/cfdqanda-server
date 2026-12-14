@@ -196,6 +196,7 @@ class SimulationRequest(BaseModel):
     case_archive: Optional[MeshFileInfo] = None  # Optional existing OpenFOAM case (.zip) for Foam-Agent to import and run
     timeout_minutes: Optional[int] = None  # Custom timeout in minutes (default: 60)
     step_mode: Optional[bool] = None  # Step-by-step controlled mode (v2); only with pipeline_mode='controlled'
+    run_on: str = 'platform'  # 'platform' (our workers) or 'local' (the user's own runner, runner_api.py)
 
 # Step-by-step controlled mode (v2), docs/active/step-mode-contract.md.
 # Mirrors step_pipeline.initial_state(); kept here so the API image does not
@@ -209,6 +210,26 @@ STEP_MODE_ALL_USERS = os.environ.get("STEP_MODE_ALL_USERS", "").strip().lower() 
 
 def _step_mode_allowed(is_exempt: bool) -> bool:
     return STEP_MODE_ALL_USERS or is_exempt
+
+# Local runner (runner_api.py, sql/local_runner.sql). A local job runs on the
+# user's own computer with the user's own model login, so the runner only ever
+# gets these llm_config keys — never an API key or token.
+LOCAL_LLM_CONFIG_KEYS = ('model_provider', 'model_version')
+
+
+def _execute_platform_only(make_query):
+    """Execute make_query() restricted to platform jobs (run_on='platform').
+
+    make_query must return a fresh query builder each call. Until
+    sql/local_runner.sql is applied the run_on column does not exist; every job
+    is then a platform job, so the unfiltered query is the right answer.
+    """
+    try:
+        return make_query().eq('run_on', 'platform').execute()
+    except Exception as e:
+        if 'run_on' not in str(e):
+            raise
+        return make_query().execute()
 
 class FeedbackRequest(BaseModel):
     file_path: str  # 文件路径，如 "output/log.blockMesh"
@@ -229,6 +250,14 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
     Requires a valid Supabase JWT in the Authorization header.
     """
     logger.info(f"Received new simulation request for user: {user_id}")
+    if sim_request.run_on not in ('platform', 'local'):
+        raise HTTPException(status_code=400, detail="run_on must be 'platform' or 'local'")
+    is_local = sim_request.run_on == 'local'
+    if is_local and (sim_request.pipeline_mode != 'auto' or sim_request.step_mode):
+        # Version 1 of the local runner runs auto mode only.
+        raise HTTPException(status_code=400,
+                            detail="Jobs on your own computer (local runner) support auto mode only for now. "
+                                   "Step-by-step and controlled mode run on the platform.")
     try:
         # --- Quota checks ---
 
@@ -248,7 +277,9 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
             except Exception:
                 pass  # if decode fails, not exempt
 
-        if not is_exempt:
+        # Local jobs run on the user's own computer and subscription: like
+        # BYOK they don't use the platform's daily quota (rate limit still applies).
+        if not is_exempt and not is_local:
             quota = _count_today_billable(user_id)
             if quota['billable'] >= USER_DAILY_TASK_LIMIT:
                 logger.warning(
@@ -263,7 +294,7 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
 
         # 1b. Claude (claude-bridge) per-model daily limit — Claude jobs only,
         # GPT/codex jobs skip this entirely. Exempt emails reuse is_exempt above.
-        if (not is_exempt and sim_request.llm_config
+        if (not is_exempt and not is_local and sim_request.llm_config
                 and sim_request.llm_config.model_provider == 'claude-bridge'):
             req_model = (sim_request.llm_config.model_version or 'opus').lower()
             bucket = 'opus' if 'opus' in req_model else 'sonnet'  # haiku/other → sonnet bucket
@@ -272,13 +303,12 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
                 hour=0, minute=0, second=0, microsecond=0
             ).isoformat()
             # Few rows per user/day — fetch and bucket in Python (keep it simple)
-            rows = (
-                supabase.table('simulations')
+            rows = _execute_platform_only(
+                lambda: supabase.table('simulations')
                 .select('llm_config')
                 .eq('user_id', user_id)
                 .gte('created_at', today_start)
                 .eq('llm_config->>model_provider', 'claude-bridge')
-                .execute()
             ).data or []
             used = 0
             for r in rows:
@@ -345,6 +375,15 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
         # 如果用户提供了 LLM 配置，写入 llm_config JSONB 列
         if sim_request.llm_config:
             insert_data['llm_config'] = sim_request.llm_config.model_dump(exclude_none=True)
+        if is_local:
+            insert_data['run_on'] = 'local'
+            # Credentials never go to a local job (nor the platform's own).
+            safe = {k: v for k, v in (insert_data.get('llm_config') or {}).items()
+                    if k in LOCAL_LLM_CONFIG_KEYS}
+            if safe:
+                insert_data['llm_config'] = safe
+            else:
+                insert_data.pop('llm_config', None)
         # Pre-run end time for checkpoint mechanism
         if sim_request.pre_run_end_time is not None:
             insert_data['pre_run_end_time'] = sim_request.pre_run_end_time
@@ -378,7 +417,14 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
             insert_data['timeout_minutes'] = sim_request.timeout_minutes
 
         # 将新任务插入到 'simulations' 表中
-        response = supabase.table('simulations').insert(insert_data).execute()
+        try:
+            response = supabase.table('simulations').insert(insert_data).execute()
+        except Exception as e:
+            if is_local and 'run_on' in str(e):
+                # sql/local_runner.sql has not been applied yet.
+                raise HTTPException(status_code=503,
+                                    detail="Running jobs on your own computer is not enabled yet.")
+            raise
 
         # 检查 Supabase 的响应，看是否有数据被返回
         if response.data:
@@ -456,17 +502,19 @@ async def get_queue_status():
     No auth required — only returns job IDs and counts, no sensitive data.
     """
     try:
-        queued = supabase.table('simulations') \
-            .select('id, created_at') \
-            .eq('status', 'queued') \
-            .is_('deleted_at', None) \
-            .order('created_at', desc=False) \
-            .execute()
-        running = supabase.table('simulations') \
-            .select('id') \
-            .eq('status', 'running') \
-            .is_('deleted_at', None) \
-            .execute()
+        # Platform queue only: a local job waits for its owner's runner and
+        # must not push platform users back in the line.
+        queued = _execute_platform_only(
+            lambda: supabase.table('simulations')
+            .select('id, created_at')
+            .eq('status', 'queued')
+            .is_('deleted_at', None)
+            .order('created_at', desc=False))
+        running = _execute_platform_only(
+            lambda: supabase.table('simulations')
+            .select('id')
+            .eq('status', 'running')
+            .is_('deleted_at', None))
         return {
             "queued_count": len(queued.data),
             "running_count": len(running.data),
@@ -1051,22 +1099,21 @@ def _count_today_billable(user_id: str) -> dict:
         hour=0, minute=0, second=0, microsecond=0
     ).isoformat()
 
-    total_resp = (
-        supabase.table('simulations')
+    # Local-runner jobs never count: they use the user's own subscription.
+    total_resp = _execute_platform_only(
+        lambda: supabase.table('simulations')
         .select('id', count='exact')
         .eq('user_id', user_id)
         .gte('created_at', today_start)
-        .execute()
     )
     total = total_resp.count if total_resp.count is not None else len(total_resp.data)
 
-    refund_resp = (
-        supabase.table('simulations')
+    refund_resp = _execute_platform_only(
+        lambda: supabase.table('simulations')
         .select('id', count='exact')
         .eq('user_id', user_id)
         .gte('created_at', today_start)
         .in_('result_data->>error_category', PLATFORM_REFUND_CATEGORIES)
-        .execute()
     )
     refunded = refund_resp.count if refund_resp.count is not None else len(refund_resp.data)
 
@@ -1312,3 +1359,13 @@ def admin_status():
             "all_healthy": all_healthy,
         },
     )
+
+
+# --- 14. Local runner endpoints (runner_api.py) ---
+# Imported last: runner_api uses this module's supabase client, verify_jwt and
+# limiter. Drop a cached copy first so a re-imported api_server (tests do this)
+# never serves a router bound to an older instance of this module.
+import sys as _sys  # noqa: E402
+_sys.modules.pop('runner_api', None)
+import runner_api  # noqa: E402
+app.include_router(runner_api.router)
