@@ -195,6 +195,14 @@ class SimulationRequest(BaseModel):
     mesh_file: Optional[MeshFileInfo] = None  # Optional custom mesh (.msh) uploaded to Supabase Storage
     case_archive: Optional[MeshFileInfo] = None  # Optional existing OpenFOAM case (.zip) for Foam-Agent to import and run
     timeout_minutes: Optional[int] = None  # Custom timeout in minutes (default: 60)
+    step_mode: Optional[bool] = None  # Step-by-step controlled mode (v2); only with pipeline_mode='controlled'
+
+# Step-by-step controlled mode (v2), docs/active/step-mode-contract.md.
+# Mirrors step_pipeline.initial_state(); kept here so the API image does not
+# need the worker modules.
+STEP_MODE_CHECKPOINTS = ['mesh_review', 'setup_review', 'viz_review']
+STEP_MODE_REVISABLE_STAGES = ('mesh_review', 'setup_review', 'run_failed', 'viz_review')
+STEP_REVISE_COMMENT_MAX = 2000
 
 class FeedbackRequest(BaseModel):
     file_path: str  # 文件路径，如 "output/log.blockMesh"
@@ -337,7 +345,14 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
         # Pipeline mode: 'auto' (default) or 'controlled' (MCP stage-by-stage)
         if sim_request.pipeline_mode != 'auto':
             insert_data['pipeline_mode'] = sim_request.pipeline_mode
-            if sim_request.checkpoints:
+            if sim_request.pipeline_mode == 'controlled' and sim_request.step_mode:
+                insert_data['pipeline_state'] = {
+                    'version': 2,
+                    'active_checkpoints': list(STEP_MODE_CHECKPOINTS),
+                    'steps': {},
+                    'history': [],
+                }
+            elif sim_request.checkpoints:
                 insert_data['pipeline_state'] = {
                     'active_checkpoints': sim_request.checkpoints
                 }
@@ -767,6 +782,9 @@ async def confirm_stage(request: Request, job_id: str, user_id: str = Depends(ve
 
         pipeline_stage = job.get('pipeline_stage')
         pipeline_state = job.get('pipeline_state') or {}
+        if pipeline_state.get('version') == 2 and pipeline_state.get('pending_action'):
+            raise HTTPException(status_code=409,
+                                detail="A revision is still being processed for this step.")
 
         # Append stage feedback (accumulative, never overwritten)
         stage_feedback = pipeline_state.setdefault('stage_feedback', [])
@@ -794,6 +812,78 @@ async def confirm_stage(request: Request, job_id: str, user_id: str = Depends(ve
         raise
     except Exception as e:
         logger.error(f"Error in confirm_stage: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/v1/simulations/{job_id}/stage/revise")
+@limiter.limit("10/minute")
+async def revise_stage(request: Request, job_id: str, user_id: str = Depends(verify_jwt)):
+    """
+    Step mode (v2): ask the agent to change the current step in natural language.
+    At viz_review the comment is a plotting request. Uses the same wake-up as
+    confirm: writes pipeline_state.pending_action and keeps status='checkpoint',
+    so only the bound worker picks it up. The revision history itself
+    (pipeline_state.history) is written by the worker.
+    """
+    try:
+        body = await request.json() if request.headers.get('content-type', '').startswith('application/json') else {}
+    except Exception:
+        body = {}
+    raw = body.get('comment') if isinstance(body, dict) else None
+    comment = raw.strip() if isinstance(raw, str) else ''
+    if not comment:
+        raise HTTPException(status_code=400, detail="comment is required (1-2000 characters).")
+    if len(comment) > STEP_REVISE_COMMENT_MAX:
+        raise HTTPException(status_code=400,
+                            detail=f"comment is too long ({len(comment)} characters, max {STEP_REVISE_COMMENT_MAX}).")
+
+    try:
+        response = supabase.table('simulations').select(
+            'id, user_id, status, pipeline_mode, pipeline_stage, pipeline_state'
+        ).eq('id', job_id).execute()
+        if not response.data:
+            raise HTTPException(status_code=404, detail=f"Simulation {job_id} not found")
+
+        job = response.data[0]
+        if job['user_id'] != user_id:
+            raise HTTPException(status_code=403, detail="Permission denied")
+        if job['status'] != 'checkpoint':
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot revise: simulation status is '{job['status']}', expected 'checkpoint'."
+            )
+        pipeline_state = job.get('pipeline_state') or {}
+        if job.get('pipeline_mode') != 'controlled' or pipeline_state.get('version') != 2:
+            raise HTTPException(status_code=409,
+                                detail="Revise is only available for step-by-step controlled tasks.")
+        pipeline_stage = job.get('pipeline_stage')
+        if pipeline_stage not in STEP_MODE_REVISABLE_STAGES:
+            raise HTTPException(status_code=409,
+                                detail=f"Cannot revise at stage '{pipeline_stage}'.")
+        if pipeline_state.get('pending_action') or pipeline_state.get('confirmed'):
+            raise HTTPException(status_code=409,
+                                detail="A previous action for this step is still being processed.")
+
+        now = datetime.now(timezone.utc).isoformat()
+        # Same stage_feedback entry shape as confirm/reject.
+        pipeline_state.setdefault('stage_feedback', []).append({
+            'stage': pipeline_stage,
+            'action': 'revise',
+            'comment': comment,
+            'timestamp': now,
+        })
+        pipeline_state['pending_action'] = {'type': 'revise', 'comment': comment, 'at': now}
+        supabase.table('simulations').update({
+            'pipeline_state': pipeline_state,
+        }).eq('id', job_id).execute()
+
+        logger.info(f"Revise requested for job {job_id} (stage={pipeline_stage}, {len(comment)} chars)")
+        return {"status": "success", "message": f"Revision of '{pipeline_stage}' requested."}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in revise_stage: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
