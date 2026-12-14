@@ -2532,9 +2532,17 @@ def _handle_controlled_pipeline(job):
             logger.info(f"Job {job_id}: diagnosed controlled-mode failure as '{diagnosed_cat}'")
             error_msg = diagnosed_msg
             extra_result = {'error_category': diagnosed_cat}
+        elif is_step_v2:
+            # step_pipeline keeps job['pipeline_stage'] current; the local
+            # pipeline_stage is the stage this call started from (None for a new job).
+            import step_pipeline
+            error_msg = step_pipeline.failure_message(job.get('pipeline_stage'), pipeline_state, e)
+            extra_result = None
         else:
             error_msg = f"Pipeline error at stage '{pipeline_stage}': {str(e)}"
             extra_result = None
+        if is_step_v2:
+            extra_result = {**(extra_result or {}), 'failed_stage': job.get('pipeline_stage') or 'starting'}
         # v2 keeps whatever stage the step pipeline last wrote (it may have
         # advanced several stages since this call started).
         _upload_and_fail(job_id, job['user_id'], error_msg,

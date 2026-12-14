@@ -781,3 +781,85 @@ def test_real_mesh_step_on_cavity(tmp_path):
     row = worker_resume(rt.db, rt, job)
     assert row["pipeline_stage"] == "setup_review"
     assert row["pipeline_state"]["steps"]["setup"]["control"]["application"] == "icoFoam"
+
+
+# ---------------------------------------------------------------- earlier versions stay viewable
+
+def test_version_one_images_kept_in_history(rt):
+    job, _ = _to_mesh_review(rt)
+    rt.fix = _edit("system/blockMeshDict", "(", "( ")
+    api_revise(rt.db, job, "Refine near the cylinder")
+    row = worker_resume(rt.db, rt, job)
+    hist = row["pipeline_state"]["history"]
+    gen = [h for h in hist if h["step"] == "mesh" and h["action"] == "generated"]
+    assert len(gen) == 1 and gen[0]["iteration"] == 1
+    assert [i["path"] for i in gen[0]["images"]] == [
+        "public/u1/7/step/mesh/1/mesh_overview.png", "public/u1/7/step/mesh/1/mesh_near_body.png"]
+    rev = [h for h in hist if h["action"] == "revise"][-1]
+    assert rev["images"][0]["path"] == "public/u1/7/step/mesh/2/mesh_overview.png"
+
+
+def test_viz_version_one_images_kept_after_request(rt):
+    job = _to_viz_review(rt)
+    first = list(rt.db.get(job)["pipeline_state"]["steps"]["viz"]["images"])
+    assert first
+    rt.llm_reply = '{"field": "Ma", "kind": "contour"}'
+    api_revise(rt.db, job, "Mach contour")
+    row = worker_resume(rt.db, rt, job)
+    hist = row["pipeline_state"]["history"]
+    gen = [h for h in hist if h["step"] == "viz" and h["action"] == "generated"]
+    assert len(gen) == 1 and gen[0]["iteration"] == 1 and gen[0]["images"] == first
+    assert row["pipeline_state"]["steps"]["viz"]["iteration"] == 2
+
+
+# ---------------------------------------------------------------- failure text
+
+@pytest.mark.parametrize("stage,ps,needle", [
+    (None, {}, "stopped while starting: boom"),
+    ("step_generating", {}, "stopped while generating the case files: boom"),
+    ("step_meshing", {}, "stopped while generating the mesh: boom"),
+    ("step_revising", {"revise_step": "setup"}, "stopped while revising the setup step: boom"),
+    ("step_revising", {}, "stopped while applying a revision: boom"),
+    ("weird_stage", {}, "stopped while at stage weird_stage: boom"),
+])
+def test_failure_message_names_the_stage(stage, ps, needle):
+    msg = sp.failure_message(stage, ps, RuntimeError("boom"))
+    assert msg.startswith("Step-by-step mode ") and msg.endswith(needle)
+    assert "None" not in msg
+
+
+def test_handle_controlled_v2_error_names_real_stage(worker):
+    sb = MagicMock()
+    sb.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+        {"status": "failed"}]
+    job = _row(None, {"version": 2, "steps": {}, "history": []}, status="running")
+
+    def _boom(j, ps, rt):
+        j["pipeline_stage"] = "step_meshing"  # what step_pipeline._set does
+        raise RuntimeError("mesher exploded")
+
+    with patch.object(worker, "supabase", sb), patch.object(worker, "_ensure_mcp_server"), \
+            patch.object(worker, "_check_prompt", return_value=[]), \
+            patch.object(sp, "advance", side_effect=_boom), \
+            patch.object(worker, "_upload_and_fail") as fail:
+        worker._handle_controlled_pipeline(job)
+    msg = fail.call_args[0][2]
+    assert msg == "Step-by-step mode stopped while generating the mesh: mesher exploded"
+    assert fail.call_args[1]["extra_result"] == {"failed_stage": "step_meshing"}
+    assert fail.call_args[1]["extra_fields"] is None
+
+
+def test_handle_controlled_v1_error_text_unchanged(worker):
+    sb = MagicMock()
+    sb.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+        {"status": "failed"}]
+    job = _row("files_review", {"active_checkpoints": ["files_review"]}, status="running")
+    with patch.object(worker, "supabase", sb), patch.object(worker, "_ensure_mcp_server"), \
+            patch.object(worker, "_check_prompt", return_value=[]), \
+            patch.object(worker, "_mcp_stage_pre_run", new=MagicMock(return_value=None)), \
+            patch("asyncio.run", side_effect=RuntimeError("tool failed")), \
+            patch.object(worker, "_upload_and_fail") as fail:
+        worker._handle_controlled_pipeline(job)
+    assert fail.call_args[0][2] == "Pipeline error at stage 'files_review': tool failed"
+    assert fail.call_args[1]["extra_result"] is None
+    assert fail.call_args[1]["extra_fields"] == {"pipeline_stage": "files_review"}

@@ -163,6 +163,11 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],  # Only methods our API uses
     allow_headers=["Content-Type", "Authorization"],  # JSON body + JWT Bearer token
 )
+
+# --- Classes (teacher view): routes and rules live in class_api.py ---
+import class_api  # noqa: E402
+class_api.configure(lambda: supabase)
+app.include_router(class_api.router)
 # ----------------------------------
 
 # --- 2. 定义数据模型 ---
@@ -196,6 +201,7 @@ class SimulationRequest(BaseModel):
     case_archive: Optional[MeshFileInfo] = None  # Optional existing OpenFOAM case (.zip) for Foam-Agent to import and run
     timeout_minutes: Optional[int] = None  # Custom timeout in minutes (default: 60)
     step_mode: Optional[bool] = None  # Step-by-step controlled mode (v2); only with pipeline_mode='controlled'
+    personal_task: Optional[bool] = None  # Class students: keep this task out of the class (teacher can't see it)
 
 # Step-by-step controlled mode (v2), docs/active/step-mode-contract.md.
 # Mirrors step_pipeline.initial_state(); kept here so the API image does not
@@ -376,6 +382,11 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
             if sim_request.timeout_minutes not in (20, 40, 60, 120):
                 raise HTTPException(status_code=400, detail="Invalid timeout. Choose 20, 40, 60, or 120 minutes.")
             insert_data['timeout_minutes'] = sim_request.timeout_minutes
+
+        # Students of a class: the task is visible to the class's teachers unless submitted as personal.
+        class_id = class_api.class_for_new_job(user_id, personal=bool(sim_request.personal_task))
+        if class_id:
+            insert_data['class_id'] = class_id
 
         # 将新任务插入到 'simulations' 表中
         response = supabase.table('simulations').insert(insert_data).execute()
