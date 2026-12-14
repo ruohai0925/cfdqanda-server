@@ -128,8 +128,10 @@ class MCPServerManager:
         """Stop the MCP server process."""
         if self._process and self._process.poll() is None:
             logger.info("Stopping MCP server (pid=%d)", self._process.pid)
+            pgid = None
             try:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
+                pgid = os.getpgid(self._process.pid)
+                os.killpg(pgid, signal.SIGTERM)
                 self._process.wait(timeout=5)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 try:
@@ -137,6 +139,29 @@ class MCPServerManager:
                 except ProcessLookupError:
                     pass
             self._process = None
+            # The python server under `conda run` can outlive the bash wrapper
+            # for a moment and keep accepting connections; a restart that
+            # probed the port then saw the dying server as "ready" (job 873).
+            if not self._wait_port_free(10.0) and pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self._wait_port_free(5.0)
+
+    def _wait_port_free(self, timeout: float = 15.0) -> bool:
+        """Wait until nothing accepts connections on our port. True if free."""
+        import socket
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                socket.create_connection((self.host, self.port), timeout=1).close()
+            except OSError:
+                return True
+            time.sleep(0.25)
+        logger.warning("MCP port %d still accepting connections %.0fs after stop",
+                       self.port, timeout)
+        return False
 
     @property
     def is_running(self) -> bool:
