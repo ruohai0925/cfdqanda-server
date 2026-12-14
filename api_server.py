@@ -203,6 +203,12 @@ class SimulationRequest(BaseModel):
 STEP_MODE_CHECKPOINTS = ['mesh_review', 'setup_review', 'viz_review']
 STEP_MODE_REVISABLE_STAGES = ('mesh_review', 'setup_review', 'run_failed', 'viz_review')
 STEP_REVISE_COMMENT_MAX = 2000
+# Rollout gate: step mode is offered to quota-exempt (admin/test) accounts only,
+# until STEP_MODE_ALL_USERS=1 opens it to everyone.
+STEP_MODE_ALL_USERS = os.environ.get("STEP_MODE_ALL_USERS", "").strip().lower() in ("1", "true", "yes")
+
+def _step_mode_allowed(is_exempt: bool) -> bool:
+    return STEP_MODE_ALL_USERS or is_exempt
 
 class FeedbackRequest(BaseModel):
     file_path: str  # 文件路径，如 "output/log.blockMesh"
@@ -346,6 +352,9 @@ async def create_simulation_task(request: Request, sim_request: SimulationReques
         if sim_request.pipeline_mode != 'auto':
             insert_data['pipeline_mode'] = sim_request.pipeline_mode
             if sim_request.pipeline_mode == 'controlled' and sim_request.step_mode:
+                if not _step_mode_allowed(is_exempt):
+                    raise HTTPException(status_code=403,
+                                        detail="Step-by-step mode is not available for this account yet.")
                 insert_data['pipeline_state'] = {
                     'version': 2,
                     'active_checkpoints': list(STEP_MODE_CHECKPOINTS),
@@ -426,6 +435,7 @@ async def get_daily_usage(request: Request, user_id: str = Depends(verify_jwt)):
             "limit": effective_limit,
             "remaining": max(0, effective_limit - quota['billable']),
             "exempt": is_exempt,
+            "step_mode": _step_mode_allowed(is_exempt),
             # Transparency fields: show the user when platform-side failures
             # have been refunded (used = total_today - refunded_platform_failures).
             "total_today": quota['total'],

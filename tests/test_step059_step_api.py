@@ -60,14 +60,37 @@ class _Base(unittest.TestCase):
 
 
 class TestCreateStepMode(_Base):
-    def _create(self, body):
+    def _post_create(self, body, open_to_all=True):
         self.sb.table.return_value.insert.return_value.execute.return_value.data = [{"id": 1}]
         with patch.object(self.api, "_count_today_billable",
                           return_value={"billable": 0, "total": 0, "refunded": 0}), \
-                patch.object(self.api, "_get_user_storage_bytes", return_value=0):
-            resp = _client().post("/api/v1/simulations", json=body)
+                patch.object(self.api, "_get_user_storage_bytes", return_value=0), \
+                patch.object(self.api, "STEP_MODE_ALL_USERS", open_to_all):
+            return _client().post("/api/v1/simulations", json=body)
+
+    def _create(self, body):
+        resp = self._post_create(body)
         self.assertEqual(resp.status_code, 200, resp.text)
         return self.sb.table.return_value.insert.call_args[0][0]
+
+    def test_step_mode_gated_to_exempt_accounts(self):
+        # Rollout gate: without STEP_MODE_ALL_USERS a non-exempt account gets 403
+        # and nothing is inserted; plain controlled mode is unaffected.
+        resp = self._post_create({"prompt": "p", "pipeline_mode": "controlled", "step_mode": True},
+                                 open_to_all=False)
+        self.assertEqual(resp.status_code, 403, resp.text)
+        self.sb.table.return_value.insert.assert_not_called()
+        resp = self._post_create({"prompt": "p", "pipeline_mode": "controlled"}, open_to_all=False)
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_daily_usage_reports_step_mode(self):
+        with patch.object(self.api, "_count_today_billable",
+                          return_value={"billable": 0, "total": 0, "refunded": 0}):
+            for flag in (False, True):
+                with patch.object(self.api, "STEP_MODE_ALL_USERS", flag):
+                    resp = _client().get("/api/v1/user/daily-usage")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.assertIs(resp.json()["step_mode"], flag)
 
     def test_step_mode_writes_v2_state(self):
         row = self._create({"prompt": "Mach 3 cylinder", "pipeline_mode": "controlled", "step_mode": True,
