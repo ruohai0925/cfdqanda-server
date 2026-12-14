@@ -1,0 +1,7 @@
+#!/bin/bash
+set -e
+set -o pipefail
+set -euo pipefail
+. "$WM_PROJECT_DIR/bin/tools/RunFunctions"
+runApplication blockMesh
+runApplication checkMesh
