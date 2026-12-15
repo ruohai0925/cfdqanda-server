@@ -725,11 +725,13 @@ class TestMigrationFile(unittest.TestCase):
     def test_claim_next_job_filters_platform_in_same_transaction(self):
         begin, commit = self.code.index("BEGIN;"), self.code.index("COMMIT;")
         col = self.code.index("ADD COLUMN IF NOT EXISTS run_on")
-        fn = self.code.index("CREATE OR REPLACE FUNCTION claim_next_job()")
+        fn = self.code.index("CREATE OR REPLACE FUNCTION public.claim_next_job()")
         self.assertTrue(begin < col < commit and begin < fn < commit)
         body = self.code[fn:self.code.index("$$ LANGUAGE sql", fn)]
         self.assertIn("run_on = 'platform'", body)
         self.assertIn("FOR UPDATE SKIP LOCKED", body)
+        # Kept from the live definition (checked 2026-12-14): never claim soft-deleted jobs.
+        self.assertIn("status = 'queued' AND deleted_at IS NULL", body)
 
     def test_schema(self):
         self.assertIn("token_hash   text        NOT NULL UNIQUE", self.code)

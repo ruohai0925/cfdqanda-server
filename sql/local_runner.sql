@@ -25,9 +25,9 @@
 -- │ The column and the new claim_next_job() are created in ONE transaction, so │
 -- │ there is no moment where local jobs can exist and the old claim function   │
 -- │ is still live.                                                             │
--- │ BEFORE APPLYING: compare section 4 with the live function                  │
--- │   SELECT pg_get_functiondef('public.claim_next_job()'::regprocedure);      │
--- │ and carry over any filter the live version has that this one lacks.       │
+-- │ Section 4 was checked against the live function on 2026-12-14          │
+-- │ (pg_get_functiondef); it keeps the live deleted_at filter. Re-check if   │
+-- │ claim_next_job() has been changed since.                                 │
 -- └────────────────────────────────────────────────────────────────────────────┘
 
 BEGIN;
@@ -75,15 +75,16 @@ CREATE INDEX IF NOT EXISTS simulations_local_queue_idx
   WHERE status = 'queued' AND run_on = 'local';
 
 -- 4. Platform workers must never claim a local job -----------------------------
--- Same as the definition in steps/Step007.md plus the run_on filter.
-
-CREATE OR REPLACE FUNCTION claim_next_job()
+-- Live definition checked 2026-12-14 (pg_get_functiondef): identical except
+-- for the run_on filter added here. Keep deleted_at: soft-deleted queued jobs
+-- must never be claimed.
+CREATE OR REPLACE FUNCTION public.claim_next_job()
 RETURNS SETOF simulations AS $$
   UPDATE simulations
   SET status = 'running', updated_at = now()
   WHERE id = (
     SELECT id FROM simulations
-    WHERE status = 'queued'
+    WHERE status = 'queued' AND deleted_at IS NULL
       AND run_on = 'platform'
     ORDER BY created_at
     LIMIT 1
