@@ -27,6 +27,7 @@ api_server.supabase as usual.
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import uuid
@@ -58,6 +59,12 @@ UPLOAD_PATH_DEPTH_MAX = 24
 RESULT_DATA_MAX_BYTES = 5 * 1024 * 1024
 TEXT_FIELD_MAX = 10000
 CLAIM_CANDIDATES = 5
+# A local job may keep at most this much in Storage, the same per-task limit
+# platform jobs have (TASK_DISK_LIMIT_MB). Measured server-side by listing the
+# job folder, so the runner's self-reported upload_stats cannot understate it.
+JOB_STORAGE_LIMIT_BYTES = int(os.environ.get("TASK_DISK_LIMIT_MB", "1024")) * 1024 * 1024
+STORAGE_LIST_PAGE = 1000
+SEEN_TOUCH_SECONDS = 60              # refresh runners.last_seen_at at most this often
 
 # Path segments a runner may never upload (credential stores inside a run dir).
 _FORBIDDEN_SEGMENTS = {".codex_auth", ".codex", ".claude", ".ssh", ".aws", ".config"}
@@ -184,7 +191,7 @@ async def verify_runner(credentials: HTTPAuthorizationCredentials = Depends(_run
     if not token.startswith(RUNNER_TOKEN_PREFIX):
         raise HTTPException(status_code=401, detail="Invalid runner token")
     try:
-        resp = _sb().table("runners").select("id, user_id, name, revoked_at") \
+        resp = _sb().table("runners").select("id, user_id, name, revoked_at, last_seen_at") \
             .eq("token_hash", _sha256(token)).execute()
     except Exception as e:
         logger.error(f"Runner token lookup failed: {e}")
@@ -195,7 +202,68 @@ async def verify_runner(credentials: HTTPAuthorizationCredentials = Depends(_run
     runner = rows[0]
     if runner.get("revoked_at"):
         raise HTTPException(status_code=401, detail="This runner has been revoked. Pair it again from the website.")
+    _touch_seen(runner)
     return runner
+
+
+def _touch_seen(runner: dict) -> None:
+    """Any authenticated runner call counts as a sign of life. Orphaned local
+    jobs (worker.expire_orphaned_local_jobs) are judged by last_seen_at."""
+    last = _parse_ts(runner.get("last_seen_at"))
+    now = _now()
+    if last and (now - last).total_seconds() < SEEN_TOUCH_SECONDS:
+        return
+    try:
+        _sb().table("runners").update({"last_seen_at": now.isoformat()}).eq("id", runner["id"]).execute()
+    except Exception as e:  # never fail a runner call over bookkeeping
+        logger.warning(f"Could not update last_seen_at for runner {runner.get('id')}: {e}")
+
+
+def storage_usage(prefix: str) -> int:
+    """Bytes stored under a Storage prefix (recursive; list() is one level, paged)."""
+    bucket = _sb().storage.from_(RESULTS_BUCKET)
+    total, stack = 0, [prefix]
+    while stack:
+        folder = stack.pop()
+        offset = 0
+        while True:
+            items = bucket.list(folder, {"limit": STORAGE_LIST_PAGE, "offset": offset}) or []
+            for item in items:
+                if item.get("id") is None:          # folder entry
+                    stack.append(f"{folder}/{item['name']}")
+                else:
+                    total += int((item.get("metadata") or {}).get("size") or 0)
+            if len(items) < STORAGE_LIST_PAGE:
+                break
+            offset += STORAGE_LIST_PAGE
+    return total
+
+
+def remove_storage_folder(prefix: str) -> None:
+    """Delete everything under a Storage prefix."""
+    bucket = _sb().storage.from_(RESULTS_BUCKET)
+    files, stack = [], [prefix]
+    while stack:
+        folder = stack.pop()
+        offset = 0
+        while True:
+            items = bucket.list(folder, {"limit": STORAGE_LIST_PAGE, "offset": offset}) or []
+            for item in items:
+                path = f"{folder}/{item['name']}"
+                (stack if item.get("id") is None else files).append(path)
+            if len(items) < STORAGE_LIST_PAGE:
+                break
+            offset += STORAGE_LIST_PAGE
+    for i in range(0, len(files), 1000):
+        bucket.remove(files[i:i + 1000])
+
+
+def _measured_usage(base: str) -> Optional[int]:
+    try:
+        return storage_usage(base)
+    except Exception as e:  # Storage hiccup: don't block the runner, but say so
+        logger.warning(f"Could not measure Storage use of {base}: {e}")
+        return None
 
 
 def _runner_job(runner: dict, job_id: int, require_running: bool = True) -> dict:
@@ -297,7 +365,7 @@ class PairRequest(BaseModel):
 
 
 @router.post("/api/v1/runner/pair")
-@_api.limiter.limit("30/minute")  # per IP; codes are 8 of 31 symbols and live 10 minutes
+@_api.limiter.limit("120/minute")  # per IP (no JWT here): a class may pair at once from one campus NAT; 31^8 codes, 10-minute life
 async def pair_runner(request: Request, body: PairRequest):
     """Exchange a pairing code for a runner token. The token is returned once."""
     name = _CONTROL_CHARS.sub("", body.name or "").strip()
@@ -460,6 +528,12 @@ async def create_upload_urls(request: Request, job_id: int, body: UploadUrlsRequ
         validate_relative_path(p)
     _runner_job(runner, job_id)
     base = storage_base_path(runner["user_id"], job_id)
+    used = _measured_usage(base)
+    if used is not None and used >= JOB_STORAGE_LIMIT_BYTES:
+        raise HTTPException(status_code=413, detail={
+            "message": f"This task already stores {used // (1024 * 1024)} MB; the per-task limit is "
+                       f"{JOB_STORAGE_LIMIT_BYTES // (1024 * 1024)} MB.",
+            "used_bytes": used, "limit_bytes": JOB_STORAGE_LIMIT_BYTES})
     bucket = _sb().storage.from_(RESULTS_BUCKET)
     try:
         from storage3.types import CreateSignedUploadUrlOptions
@@ -527,6 +601,22 @@ async def complete_job(request: Request, job_id: int, runner: dict = Depends(ver
     clean["storage_base_path"] = base
 
     _runner_job(runner, job_id)
+    used = _measured_usage(base)
+    if used is not None:
+        # The storage quota sums upload_stats.total_bytes: use what is really there.
+        clean["upload_stats"] = {**(clean.get("upload_stats") or {}), "total_bytes": used}
+        if used > JOB_STORAGE_LIMIT_BYTES:
+            limit_mb = JOB_STORAGE_LIMIT_BYTES // (1024 * 1024)
+            try:
+                remove_storage_folder(base)
+            except Exception as e:
+                logger.error(f"Job {job_id}: could not remove over-limit uploads under {base}: {e}")
+            status = "failed"
+            clean = {"storage_base_path": base, "error_category": "disk_exceeded",
+                     "upload_stats": {"total_bytes": 0},
+                     "error": f"The results uploaded from your computer ({used // (1024 * 1024)} MB) exceed "
+                              f"the {limit_mb} MB per-task limit, so they were removed. Use a coarser mesh, "
+                              f"fewer write times or purgeWrite, and run it again."}
     fields = {"status": status, "result_data": clean, "updated_at": _now().isoformat()}
     if status == "completed":
         # Same as worker._upload_and_complete for auto mode.

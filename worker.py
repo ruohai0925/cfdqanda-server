@@ -762,6 +762,67 @@ def _release_local_job(job):
     return True
 
 
+# --- 3c. Local-runner jobs whose runner went silent ---
+# A run_on='local' job runs on the user's computer (runner_api.py). If that
+# runner dies mid-job nothing else would ever finish the row, so a job whose
+# runner has not been heard from (runners.last_seen_at, refreshed by every
+# runner call) for LOCAL_RUNNER_TIMEOUT_MIN is failed. Every worker runs the
+# check; the conditional update makes it idempotent.
+LOCAL_RUNNER_TIMEOUT = int(os.environ.get('LOCAL_RUNNER_TIMEOUT_MIN', '30')) * 60
+ORPHAN_CHECK_INTERVAL = 300
+_last_orphan_check = 0.0
+
+
+def _parse_iso(value):
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00')) if value else None
+    except ValueError:
+        return None
+
+
+def expire_orphaned_local_jobs():
+    global _last_orphan_check
+    now = time.time()
+    if now - _last_orphan_check < ORPHAN_CHECK_INTERVAL:
+        return
+    _last_orphan_check = now
+    try:
+        jobs = (supabase.table('simulations')
+                .select('id, runner_id, updated_at, result_data')
+                .eq('status', 'running').eq('run_on', 'local').execute()).data or []
+        if not jobs:
+            return
+        runner_ids = sorted({j['runner_id'] for j in jobs if j.get('runner_id')})
+        seen = {}
+        if runner_ids:
+            rows = (supabase.table('runners').select('id, last_seen_at')
+                    .in_('id', runner_ids).execute()).data or []
+            seen = {r['id']: _parse_iso(r.get('last_seen_at')) for r in rows}
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=LOCAL_RUNNER_TIMEOUT)
+        minutes = LOCAL_RUNNER_TIMEOUT // 60
+        for job in jobs:
+            stamps = [t for t in (seen.get(job.get('runner_id')), _parse_iso(job.get('updated_at'))) if t]
+            if stamps and max(stamps) >= cutoff:
+                continue
+            rd = dict(job.get('result_data') or {})
+            rd.update({
+                'error': (f"The runner on your computer stopped responding (nothing heard for over "
+                          f"{minutes} minutes), so this task was stopped. Check that Docker and the "
+                          f"runner are still running, then submit the task again."),
+                'error_category': 'runner_offline',
+            })
+            done = (supabase.table('simulations')
+                    .update({'status': 'failed', 'result_data': rd,
+                             'updated_at': datetime.now(timezone.utc).isoformat()})
+                    .eq('id', job['id']).eq('status', 'running').eq('run_on', 'local').execute()).data
+            if done:
+                logger.warning(f"[{WORKER_ID}] Local job {job['id']}: runner silent > {minutes} min, marked failed")
+    except Exception as e:
+        if 'run_on' in str(e) or 'runners' in str(e):
+            return  # sql/local_runner.sql not applied yet: there are no local jobs
+        logger.error(f"Orphaned local-job check failed: {e}", exc_info=True)
+
+
 # --- 4. Purge & TTL auto-expiry ---
 
 # Throttle: run at most once per hour
@@ -3685,6 +3746,7 @@ def main_loop():
         try:
             # Purge cycle: auto-expire old tasks + hard-delete expired soft-deleted (throttled internally)
             run_purge_cycle()
+            expire_orphaned_local_jobs()
 
             processed_a_job = find_and_process_job()
             if not processed_a_job:

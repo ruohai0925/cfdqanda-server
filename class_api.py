@@ -21,6 +21,7 @@ jobs attached by the API; it is re-checked so a row that got a class_id some
 other way is never shown, and so jobs created before joining never are.
 """
 
+import hashlib
 import logging
 import os
 import re
@@ -52,7 +53,16 @@ _JOB_COLUMNS = ("id, user_id, class_id, prompt, status, created_at, deleted_at, 
 
 _get_supabase: Optional[Callable] = None
 router = APIRouter(prefix="/api/v1/classes", tags=["classes"])
-limiter = Limiter(key_func=get_remote_address)
+def _rate_key(request):
+    """Per signed-in session rather than per IP: a class joins at once from one
+    campus NAT. Requests without a token fall back to the IP."""
+    auth = request.headers.get("authorization", "")
+    if auth:
+        return "auth:" + hashlib.sha256(auth.encode()).hexdigest()[:32]
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=_rate_key)
 _bearer = HTTPBearer()
 
 

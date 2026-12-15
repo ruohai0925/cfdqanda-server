@@ -136,7 +136,24 @@ async def verify_jwt(credentials: HTTPAuthorizationCredentials = Depends(securit
 app = FastAPI()
 
 # --- Rate Limiting ---
-limiter = Limiter(key_func=get_remote_address)
+def _rate_key(request: Request) -> str:
+    """Rate-limit bucket: per user when the request carries a valid Supabase JWT,
+    per IP otherwise. A class behind one campus NAT shares an IP, so IP buckets
+    would make 40 students share one 5/minute allowance. The token is verified
+    here so nobody can drain another user's bucket by forging a 'sub'."""
+    auth = request.headers.get("authorization", "")
+    if SUPABASE_JWT_SECRET and auth[:7].lower() == "bearer ":
+        try:
+            payload = jwt.decode(auth[7:].strip(), SUPABASE_JWT_SECRET,
+                                 algorithms=["HS256"], audience="authenticated")
+            if payload.get("sub"):
+                return "user:" + payload["sub"]
+        except jwt.InvalidTokenError:
+            pass
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=_rate_key)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
